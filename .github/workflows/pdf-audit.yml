@@ -1,0 +1,137 @@
+name: PDF Audit (200,000 Sharded)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_count:
+        description: "Number of PDFs to fetch if manifest/urls.txt is missing"
+        required: false
+        default: "200000"
+      workers:
+        description: "Concurrent download/parse threads per shard"
+        required: false
+        default: "15"
+      max_pages:
+        description: "Max pages scanned per PDF"
+        required: false
+        default: "40"
+      max_mb:
+        description: "Skip PDFs larger than this (MB)"
+        required: false
+        default: "25"
+      timeout:
+        description: "Per-download timeout in seconds"
+        required: false
+        default: "150"
+
+jobs:
+  manifest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build or reuse URL manifest
+        run: |
+          if [ -s manifest/urls.txt ]; then
+            echo "Using committed manifest/urls.txt ($(wc -l < manifest/urls.txt) URLs)"
+          else
+            python scripts/fetch_manifest.py \
+              --target "${{ inputs.target_count }}" \
+              --out manifest/urls.txt
+          fi
+
+      - name: Upload manifest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-manifest
+          path: manifest/urls.txt
+          retention-days: 30
+
+  audit:
+    needs: manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install --no-cache-dir -r requirements.txt
+
+      - name: Download manifest artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: pdf-manifest
+          path: manifest
+
+      - name: Audit shard ${{ matrix.shard }}
+        run: |
+          python scripts/audit_pdfs.py \
+            --manifest manifest/urls.txt \
+            --shard-index "${{ matrix.shard }}" \
+            --shard-count 20 \
+            --workers "${{ inputs.workers }}" \
+            --timeout "${{ inputs.timeout }}" \
+            --max-pages "${{ inputs.max_pages }}" \
+            --max-mb "${{ inputs.max_mb }}" \
+            --out "results/shard-${{ matrix.shard }}.jsonl"
+
+      - name: Upload shard results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: results/shard-${{ matrix.shard }}.jsonl
+          retention-days: 30
+
+  aggregate:
+    needs: audit
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download all shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: results
+          merge-multiple: false
+
+      - name: Aggregate report
+        run: |
+          python scripts/aggregate_report.py \
+            --input-dir results \
+            --out-json final/summary.json \
+            --out-txt final/report.txt
+          cat final/report.txt
+
+      - name: Write job summary
+        run: |
+          {
+            echo '```text'
+            cat final/report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload final report
+        uses: actions/upload-artifact@v4
+        with:
+          name: pdf-audit-report
+          path: final/
+          retention-days: 90
