@@ -10,8 +10,8 @@ Example:
   python scripts/audit_pdfs.py \
     --manifest manifest/urls.txt \
     --shard-index 0 \
-    --shard-count 10 \
-    --workers 8 \
+    --shard-count 20 \
+    --workers 15 \
     --out results/shard-0.jsonl
 """
 
@@ -451,10 +451,10 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True, help="Output JSONL path")
     parser.add_argument("--shard-index", type=int, default=0, help="0-based shard index")
     parser.add_argument("--shard-count", type=int, default=1, help="Total number of shards")
-    parser.add_argument("--workers", type=int, default=8, help="Concurrent worker threads")
-    parser.add_argument("--timeout", type=int, default=25, help="Per-download timeout in seconds")
+    parser.add_argument("--workers", type=int, default=15, help="Concurrent worker threads")
+    parser.add_argument("--timeout", type=int, default=150, help="Per-download timeout in seconds")
     parser.add_argument("--max-mb", type=float, default=25.0, help="Skip PDFs larger than this")
-    parser.add_argument("--max-pages", type=int, default=20, help="Max pages scanned per PDF")
+    parser.add_argument("--max-pages", type=int, default=40, help="Max pages scanned per PDF")
     parser.add_argument("--limit", type=int, default=0, help="Optional cap for quick test runs")
     args = parser.parse_args()
 

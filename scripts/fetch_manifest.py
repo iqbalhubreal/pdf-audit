@@ -7,7 +7,7 @@ Supports pulling diverse PDFs from:
   - Local custom URL files (one URL per line)
 
 Example:
-  python scripts/fetch_manifest.py --target 5000 --out manifest/urls.txt
+  python scripts/fetch_manifest.py --target 200000 --out manifest/urls.txt
 """
 
 from __future__ import annotations
@@ -134,7 +134,7 @@ def fetch_internet_archive_urls(limit: int) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Build a manifest of PDF URLs.")
-    parser.add_argument("--target", type=int, default=5000, help="Total target URLs")
+    parser.add_argument("--target", type=int, default=200000, help="Total target URLs")
     parser.add_argument(
         "--out", type=Path, default=Path("manifest/urls.txt"), help="Output file"
     )
