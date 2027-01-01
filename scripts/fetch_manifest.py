@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Build a deduplicated manifest of public-domain PDF URLs.
+"""Build a diverse, deduplicated manifest of public-domain / open-access PDF URLs.
 
-Supports pulling diverse PDFs from:
+Pulls from multiple independent sources to avoid single-corpus bias:
+  - HAL Open Science (articles, reports, theses, books, posters — mixed Office/InDesign/LaTeX)
   - arXiv (LaTeX, multi-column, subsetted fonts, equations)
-  - Internet Archive (scanned/OCR books, historical fonts, mixed layouts)
-  - Local custom URL files (one URL per line)
+  - Internet Archive (scanned/OCR books, historical fonts, specialized image codecs)
+  - Optional curated public government/tax AcroForm PDFs (--include-forms, on by default)
+  - Local custom URL files (--extra-file, one URL per line)
 
 Example:
   python scripts/fetch_manifest.py --target 200000 --out manifest/urls.txt
@@ -25,6 +27,20 @@ from pathlib import Path
 
 USER_AGENT = "pdf-editor-audit/1.0 (https://github.com/example/pdf-audit)"
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504, 507}
+
+# Small guaranteed seed of public fillable government/tax forms (AcroForm / XFA / complex layouts)
+DEFAULT_FORM_URLS = [
+    "https://www.irs.gov/pub/irs-pdf/fw4.pdf",
+    "https://www.irs.gov/pub/irs-pdf/fw9.pdf",
+    "https://www.irs.gov/pub/irs-pdf/f1040.pdf",
+    "https://www.irs.gov/pub/irs-pdf/f1040s1.pdf",
+    "https://www.irs.gov/pub/irs-pdf/fw8ben.pdf",
+    "https://www.irs.gov/pub/irs-pdf/fss4.pdf",
+    "https://www.irs.gov/pub/irs-pdf/f2848.pdf",
+    "https://www.irs.gov/pub/irs-pdf/f8821.pdf",
+    "https://www.irs.gov/pub/irs-pdf/f1065.pdf",
+    "https://www.irs.gov/pub/irs-pdf/f1120.pdf",
+]
 
 
 def _http_get(
@@ -69,6 +85,75 @@ def _http_get(
 
     assert last_exc is not None
     raise last_exc
+
+
+def fetch_hal_urls(limit: int) -> list[str]:
+    """Fetch diverse direct PDF URLs from HAL Open Science using cursor paging.
+
+    Cycles across document types (reports, books, theses, posters, articles,
+    conference papers, memoirs) to cover Word, LibreOffice, InDesign, Acrobat,
+    and LaTeX producers. Requires no API key.
+    """
+    doc_types = ["REPORT", "OUV", "THESE", "POSTER", "COMM", "ART", "MEM"]
+    per_type = max(1, (limit + len(doc_types) - 1) // len(doc_types))
+    urls: list[str] = []
+
+    for dtype in doc_types:
+        if len(urls) >= limit:
+            break
+        cursor = "*"
+        fetched_type = 0
+        consecutive_failures = 0
+        while fetched_type < per_type and len(urls) < limit:
+            rows = min(500, per_type - fetched_type)
+            params = urllib.parse.urlencode(
+                {
+                    "q": f"docType_s:{dtype} AND fileMain_s:[* TO *]",
+                    "fq": "submitType_s:file",
+                    "fl": "fileMain_s",
+                    "sort": "docid asc",
+                    "rows": rows,
+                    "cursorMark": cursor,
+                    "wt": "json",
+                }
+            )
+            api_url = f"https://api.archives-ouvertes.fr/search/?{params}"
+            try:
+                data = json.loads(
+                    _http_get(api_url, timeout=45, max_retries=5, base_delay=3.0).decode("utf-8")
+                )
+                consecutive_failures = 0
+            except Exception as exc:
+                consecutive_failures += 1
+                print(
+                    f"[hal:{dtype}] warning (failure {consecutive_failures}/3): {exc}",
+                    file=sys.stderr,
+                )
+                if consecutive_failures >= 3:
+                    break
+                time.sleep(5.0 * consecutive_failures)
+                continue
+
+            docs = data.get("response", {}).get("docs", [])
+            next_cursor = data.get("nextCursorMark")
+            if not docs:
+                break
+
+            for doc in docs:
+                pdf_url = doc.get("fileMain_s")
+                if not pdf_url or not isinstance(pdf_url, str):
+                    continue
+                urls.append(pdf_url)
+                fetched_type += 1
+                if len(urls) >= limit or fetched_type >= per_type:
+                    break
+
+            if not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
+            time.sleep(0.5)
+
+    return urls
 
 
 def fetch_arxiv_urls(limit: int) -> list[str]:
@@ -195,16 +280,33 @@ def fetch_internet_archive_urls(limit: int) -> list[str]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build a manifest of PDF URLs.")
+    parser = argparse.ArgumentParser(description="Build a diverse manifest of PDF URLs.")
     parser.add_argument("--target", type=int, default=200000, help="Total target URLs")
     parser.add_argument(
         "--out", type=Path, default=Path("manifest/urls.txt"), help="Output file"
     )
     parser.add_argument(
-        "--arxiv-share",
+        "--hal-share",
         type=float,
         default=0.5,
+        help="Fraction of URLs to pull from HAL Open Science (0.0-1.0)",
+    )
+    parser.add_argument(
+        "--arxiv-share",
+        type=float,
+        default=0.25,
         help="Fraction of URLs to pull from arXiv (0.0-1.0)",
+    )
+    parser.add_argument(
+        "--archive-share",
+        type=float,
+        default=0.25,
+        help="Fraction of URLs to pull from Internet Archive (0.0-1.0)",
+    )
+    parser.add_argument(
+        "--no-forms",
+        action="store_true",
+        help="Disable adding the curated public tax/government AcroForm seed URLs",
     )
     parser.add_argument(
         "--extra-file",
@@ -218,27 +320,48 @@ def main() -> int:
     seen: set[str] = set()
     final_urls: list[str] = []
 
-    def add_all(items: list[str]) -> None:
+    def add_all(items: list[str]) -> int:
+        before = len(final_urls)
         for u in items:
             u = u.strip()
             if u and not u.startswith("#") and u not in seen:
                 seen.add(u)
                 final_urls.append(u)
+        return len(final_urls) - before
+
+    if not args.no_forms:
+        added = add_all(DEFAULT_FORM_URLS)
+        print(f"Added {added} curated government/form PDF URLs")
 
     for extra in args.extra_file:
         if extra.exists():
-            add_all(extra.read_text(encoding="utf-8").splitlines())
+            added = add_all(extra.read_text(encoding="utf-8").splitlines())
+            print(f"Added {added} URLs from {extra}")
 
     remaining = max(0, args.target - len(final_urls))
     if remaining > 0:
-        arxiv_target = int(remaining * max(0.0, min(1.0, args.arxiv_share)))
-        archive_target = remaining - arxiv_target
+        weights = [
+            max(0.0, args.hal_share),
+            max(0.0, args.arxiv_share),
+            max(0.0, args.archive_share),
+        ]
+        total_w = sum(weights) or 1.0
+        hal_target = int(remaining * (weights[0] / total_w))
+        arxiv_target = int(remaining * (weights[1] / total_w))
+        archive_target = remaining - hal_target - arxiv_target
+
+        if hal_target > 0:
+            print(f"Fetching ~{hal_target} URLs from HAL Open Science...")
+            added = add_all(fetch_hal_urls(hal_target))
+            print(f"  -> added {added} unique HAL URLs")
         if arxiv_target > 0:
             print(f"Fetching ~{arxiv_target} URLs from arXiv...")
-            add_all(fetch_arxiv_urls(arxiv_target))
+            added = add_all(fetch_arxiv_urls(arxiv_target))
+            print(f"  -> added {added} unique arXiv URLs")
         if archive_target > 0:
             print(f"Fetching ~{archive_target} URLs from Internet Archive...")
-            add_all(fetch_internet_archive_urls(archive_target))
+            added = add_all(fetch_internet_archive_urls(archive_target))
+            print(f"  -> added {added} unique Internet Archive URLs")
 
     final_urls = final_urls[: args.target]
     args.out.parent.mkdir(parents=True, exist_ok=True)
