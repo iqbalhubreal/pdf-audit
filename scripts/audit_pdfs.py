@@ -304,9 +304,12 @@ def analyze_pdf_bytes(data: bytes, url: str, max_pages: int) -> dict[str, Any]:
             stats["text_extract_errors"] += 1
             continue
 
-        rot = page.get("/Rotate")
-        if rot and rot % 360 != 0:
-            stats["rotated_pages"] += 1
+        rot = _resolve(page.get("/Rotate"))
+        try:
+            if rot is not None and int(rot) % 360 != 0:
+                stats["rotated_pages"] += 1
+        except (TypeError, ValueError):
+            pass
 
         annots = _resolve(page.get("/Annots"))
         if isinstance(annots, list) and annots:

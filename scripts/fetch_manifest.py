@@ -14,24 +14,65 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 USER_AGENT = "pdf-editor-audit/1.0 (https://github.com/example/pdf-audit)"
+RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504, 507}
 
 
-def _http_get(url: str, timeout: int = 30) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+def _http_get(
+    url: str,
+    timeout: int = 30,
+    max_retries: int = 5,
+    base_delay: float = 3.0,
+) -> bytes:
+    """Fetch a URL with exponential backoff and jitter on transient errors."""
+    last_exc: Exception | None = None
+    for attempt in range(max_retries):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code not in RETRYABLE_HTTP_CODES or attempt == max_retries - 1:
+                raise
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            if retry_after and retry_after.isdigit():
+                delay = min(120.0, float(retry_after))
+            else:
+                delay = min(120.0, base_delay * (2 ** attempt)) + random.uniform(0.5, 2.0)
+            print(
+                f"[retry] HTTP {exc.code} (attempt {attempt + 1}/{max_retries}), "
+                f"sleeping {delay:.1f}s...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if attempt == max_retries - 1:
+                raise
+            delay = min(120.0, base_delay * (2 ** attempt)) + random.uniform(0.5, 2.0)
+            print(
+                f"[retry] {type(exc).__name__} (attempt {attempt + 1}/{max_retries}), "
+                f"sleeping {delay:.1f}s...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def fetch_arxiv_urls(limit: int) -> list[str]:
-    """Fetch diverse arXiv PDF URLs across several categories."""
+    """Fetch diverse arXiv PDF URLs across several categories with polite pacing."""
     categories = [
         "cs.LG",
         "cs.SE",
@@ -50,6 +91,7 @@ def fetch_arxiv_urls(limit: int) -> list[str]:
             break
         start = 0
         fetched_cat = 0
+        consecutive_failures = 0
         while fetched_cat < per_cat and len(urls) < limit:
             batch = min(200, per_cat - fetched_cat)
             params = urllib.parse.urlencode(
@@ -63,11 +105,19 @@ def fetch_arxiv_urls(limit: int) -> list[str]:
             )
             api_url = f"https://export.arxiv.org/api/query?{params}"
             try:
-                raw = _http_get(api_url)
+                raw = _http_get(api_url, timeout=45, max_retries=5, base_delay=5.0)
                 root = ET.fromstring(raw)
+                consecutive_failures = 0
             except Exception as exc:
-                print(f"[arxiv:{cat}] warning: {exc}", file=sys.stderr)
-                break
+                consecutive_failures += 1
+                print(
+                    f"[arxiv:{cat}] warning (failure {consecutive_failures}/3): {exc}",
+                    file=sys.stderr,
+                )
+                if consecutive_failures >= 3:
+                    break
+                time.sleep(10.0 * consecutive_failures)
+                continue
 
             entries = root.findall("atom:entry", ns)
             if not entries:
@@ -84,8 +134,8 @@ def fetch_arxiv_urls(limit: int) -> list[str]:
                     break
 
             start += len(entries)
-            # Polite delay for arXiv API
-            time.sleep(1.5)
+            # Respect arXiv API guideline (~1 request every 3 seconds)
+            time.sleep(3.5)
 
     return urls
 
@@ -95,6 +145,7 @@ def fetch_internet_archive_urls(limit: int) -> list[str]:
     urls: list[str] = []
     page = 1
     rows = 200
+    consecutive_failures = 0
 
     while len(urls) < limit:
         params = urllib.parse.urlencode(
@@ -109,10 +160,21 @@ def fetch_internet_archive_urls(limit: int) -> list[str]:
         )
         search_url = f"https://archive.org/advancedsearch.php?{params}"
         try:
-            data = json.loads(_http_get(search_url).decode("utf-8"))
+            data = json.loads(
+                _http_get(search_url, timeout=45, max_retries=5, base_delay=3.0).decode("utf-8")
+            )
+            consecutive_failures = 0
         except Exception as exc:
-            print(f"[archive.org] warning: {exc}", file=sys.stderr)
-            break
+            consecutive_failures += 1
+            print(
+                f"[archive.org] warning at page {page} (failure {consecutive_failures}/3): {exc}",
+                file=sys.stderr,
+            )
+            if consecutive_failures >= 3:
+                break
+            page += 1
+            time.sleep(5.0 * consecutive_failures)
+            continue
 
         docs = data.get("response", {}).get("docs", [])
         if not docs:
@@ -127,7 +189,7 @@ def fetch_internet_archive_urls(limit: int) -> list[str]:
                 break
 
         page += 1
-        time.sleep(0.5)
+        time.sleep(1.0)
 
     return urls
 
